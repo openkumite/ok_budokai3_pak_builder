@@ -9,6 +9,10 @@ The game runs as a Rust WebAssembly module inside OpenKumite, without a BIOS or 
 
 ## Build and play
 
+In OpenKumite open **Game data → Pak builders** and get Budokai 3, or add `budokai3.builder` from the
+[releases](https://github.com/openkumite/ok_budokai3_pak_builder/releases) as a file. Then choose your disc: a CHD or
+ISO, or a ZIP or 7z of one. The pak is about 1.06 GB, or 740 MB without the music, and takes a minute or two to make.
+
 From source, with stable Rust and `sh`:
 
 ```sh
@@ -18,11 +22,7 @@ cargo run --locked --release -- budokai3 out/budokai3.pak --budokai3 "/path/to/D
 openkumite out/budokai3.pak
 ```
 
-The disc may be an ISO or CHD, or a ZIP or 7z of one. The pak is about 1.06 GB, or 740 MB without the music: add
-`--without budokai3/music` to leave it out.
-
-To add the builder to OpenKumite itself, make `budokai3.builder` (see Development), then open **Game data → Pak
-builders** and add it from the file.
+Add `--without budokai3/music` to leave the music out.
 
 ## The game
 
