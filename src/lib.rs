@@ -1,6 +1,9 @@
 //! The native CLI and OpenKumite's WASI builder share one conversion.
+mod moves;
+mod pictures;
+mod voices;
 use anyhow::{Context, Result, ensure};
-use ok_budokai3_converter::{arenas, disc::Disc, fighters, formats::amt, glb, sound};
+use ok_budokai3_converter::{arenas, disc::Disc, fighters, sound};
 use ok_converter_common::io::Vfs;
 use ok_converter_common::psx::{Pcm, flac};
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
@@ -18,7 +21,7 @@ pub const GAME: Game = Game {
     id: "budokai3",
     name: "Dragon Ball Z: Budokai 3",
     version: env!("CARGO_PKG_VERSION"),
-    data: 1,
+    data: 2,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: "budokai3",
@@ -66,6 +69,7 @@ impl PakBuilder for Budokai3 {
         };
         step("Fighters")?;
         let mut cast: Vec<Value> = vec![];
+        let mut numbers = std::collections::HashMap::new();
         for model in fighters(&common, &files)? {
             // Five of the story's characters have no fighting motions on the disc.
             if model["clips"].as_u64().is_none_or(|n| n < 60) {
@@ -74,27 +78,70 @@ impl PakBuilder for Budokai3 {
                 }
                 continue;
             }
-            let part = json!({"file": model["file"], "thumb": model["thumb"]});
+            let file = model["file"].as_str().context("no file")?;
+            let number: usize = file.trim_start_matches("fighters/").trim_end_matches(".glb").parse()?;
+            numbers.insert(number, file.to_owned());
+            // Later forms are not costumes to choose.
+            let Some(forms) = moves::forms(number) else { continue };
+            let part = json!({"file": model["file"], "thumb": model["thumb"], "forms": forms});
             match cast.last_mut().filter(|f| f["name"] == model["group"]).and_then(|f| f["models"].as_array_mut()) {
                 Some(models) => models.push(part),
                 None => cast.push(json!({"name": model["group"], "models": [part]})),
             }
         }
         ensure!(cast.len() == FIGHTERS, "Incomplete fighters");
+        step("Moves")?;
+        let get = |i: usize| common.get(i);
+        let mut pictures = pictures::Faces::new(&common, &files, FIGHTERS);
+        files.write("moves/common.json", moves::common(&get(moves::COMMON)?)?.to_string().as_bytes())?;
+        for (id, fighter) in cast.iter_mut().enumerate() {
+            let source =
+                moves::SOURCES.iter().find(|s| fighter["name"] == s.name).context("a fighter without moves")?;
+            let file = format!("moves/{id}.json");
+            files.write(&file, moves::fighter(source, &get)?.to_string().as_bytes())?;
+            let faces = pictures.add(id, source.faces, moves::BUSTS[id])?;
+            fighter["moves"] = json!(file);
+            for model in fighter["models"].as_array_mut().into_iter().flatten() {
+                let forms: Vec<Value> = model["forms"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(k, n)| {
+                        let file = n.as_u64().and_then(|n| numbers.get(&(n as usize)));
+                        json!({"file": file, "face": faces[k.min(faces.len() - 1)]})
+                    })
+                    .collect();
+                model["forms"] = json!(forms);
+            }
+        }
+        pictures.finish()?;
         step("Arenas")?;
         let mut places = arenas(&common, &files)?;
         places.retain(|a| a["file"].as_str().and_then(wanted).is_some());
         ensure!(places.len() == ARENAS, "Incomplete arenas");
         step("Pictures")?;
-        let menu = amt(&disc.afs("USR/DATA_ENG.AFS")?.get(2028)?);
-        for (name, k) in [("title", 0), ("menu", 7)] {
-            let picture = menu.get(k).and_then(Option::as_ref).context("no menu pictures")?;
-            files.write(&format!("pictures/{name}.png"), &glb::png(picture)?)?;
-        }
+        pictures::menus(&disc.afs("USR/DATA_ENG.AFS")?, &common, &files)?;
         step("Sound")?;
         for (k, (rate, samples)) in sound::bank(&common.get(3939)?, &common.get(3938)?)?.into_iter().enumerate() {
             let pcm = Pcm { rate, channels: 1, samples };
             files.write(&format!("sfx/{k:02}.flac"), &flac(&pcm)?)?;
+        }
+        let english = disc.afs("USR/DATA_ENG.AFS")?;
+        let mut banks = vec![("battle".to_owned(), voices::BATTLE)];
+        for (fighter, entry) in cast.iter_mut().zip(voices::VOICES) {
+            let name = format!("voice{entry}");
+            fighter["voice"] = json!(name);
+            if banks.iter().all(|b| b.1 != entry) {
+                banks.push((name, entry));
+            }
+        }
+        for (name, entry) in banks {
+            for (n, (rate, samples)) in voices::bank(&english.get(entry)?)?.into_iter().enumerate() {
+                if !samples.is_empty() {
+                    files.write(&format!("{name}/{n:02}.flac"), &flac(&Pcm { rate, channels: 1, samples })?)?;
+                }
+            }
         }
         let mut songs = vec![];
         if music {
@@ -108,7 +155,7 @@ impl PakBuilder for Budokai3 {
                 songs.push(file);
             }
         }
-        let index = json!({"format": 1, "fighters": cast, "arenas": places, "music": songs});
+        let index = json!({"format": 2, "fighters": cast, "arenas": places, "music": songs});
         work.write("index.json", index.to_string().as_bytes())?;
         step("Writing the pak")?;
         let pak = Pak::new(&GAME, LOGIC, job, out)?;

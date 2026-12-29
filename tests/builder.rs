@@ -29,7 +29,7 @@ fn one_disc_and_a_playable_module() {
     let [disc] = game.inputs else { panic!("one input") };
     assert_eq!((game.id, disc.id, disc.required, disc.kind), ("budokai3", "budokai3", true, InputKind::Image));
     assert_eq!(game.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(game.data, 1);
+    assert_eq!(game.data, 2);
     assert_eq!(disc.optional.iter().map(|p| p.id).collect::<Vec<_>>(), ["music"]);
     let wasm = Budokai3.logic();
     assert!(wasm.starts_with(b"\0asm"));
@@ -81,6 +81,17 @@ fn verify(file: &Path, music: bool) -> Result<()> {
         check(&m["thumb"], b"\x89PNG")
     })?;
     rows("music").iter().try_for_each(|f| check(f, b"fLaC"))?;
+    let formed = rows("fighters").iter().flat_map(|f| f["models"].as_array().unwrap());
+    formed.flat_map(|m| m["forms"].as_array().unwrap()).try_for_each(|f| {
+        check(&f["file"], b"glTF")?;
+        check(&f["face"], b"\x89PNG")
+    })?;
+    // A cry of each, and a blow's sound.
+    rows("fighters")
+        .iter()
+        .try_for_each(|f| check(&format!("{}/00.flac", f["voice"].as_str().unwrap()).into(), b"fLaC"))?;
+    check(&"battle/00.flac".into(), b"fLaC")?;
+    rows("fighters").iter().try_for_each(|f| check(&f["moves"], b"{\"co"))?;
     let names = pak.names()?;
     assert_eq!(names.iter().filter(|n| n.starts_with("assets/music/")).count(), songs);
     assert!(!names.iter().any(|n| n.contains("/96.") || n.contains("/3765.")), "only what the game reads");
@@ -99,8 +110,8 @@ fn full_disc_and_without_music() -> Result<()> {
     Ok(())
 }
 
-/// Down twice to PRACTICE, both fighters, the arena.
-const FIGHT: &str = "32,0,32,0,1,0,1,0,1,0,1,0,0,0,0";
+/// The title, down to PRACTICE, both fighters, the arena.
+const FIGHT: &str = "1,0,32,0,32,0,32,0,32,0,32,0,1,0,1,0,1,0,1,0,0,0,0";
 
 #[test]
 fn openkumite_can_draw_the_game() -> Result<()> {

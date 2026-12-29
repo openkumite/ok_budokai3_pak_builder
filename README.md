@@ -26,43 +26,52 @@ Add `--without budokai3/music` to leave the music out.
 
 ## The game
 
-All 47 fighters in every costume and form and 16 arenas, in five modes: **VS CPU**, **VS PLAYER** on one computer,
-**PRACTICE** (the other fighter stands still and recovers), **WATCH** (the computer against itself) and **MOTION GALLERY**.
-A match is the first to two rounds of 60 seconds.
+All 47 fighters in every costume and form and 16 arenas. **1P VS COM**, **1P VS 2P**, **COM VS COM**, **Team Battle**
+(two against two) and **Free for All** (four, each alone) with the computer in the empty places, **Practice** and a
+**Motion Gallery**. In the four-player modes others join by pressing a button in the select screen.
 
-| Action | Solo keyboard | Pad |
-| --- | --- | --- |
-| Left punch, right punch | U, I | 1, 2 |
-| Left kick, right kick | J, K | 3, 4 |
-| Another strike | Forward or Down with a button | the same |
-| Energy blast | U + I | 1 + 2 |
-| Guard high and middle | hold Back | the same |
-| Guard middle and low | hold Down + Back | the same |
-| Sidestep | Up, Down | the same |
-| Pause, with this list | Enter | Start |
+A fight is one round of 99 seconds with three bars of health.
 
-Forward is towards the opponent, and from afar it is a dash. When a strike lands or is guarded, press the next one: up
-to three, and the third hit knocks down. A blast is guarded high or stepped around.
+| Action | Buttons |
+| --- | --- |
+| Punch, kick, guard, energy | P, K, G, E: square, triangle, cross, circle, or U, I, J, K |
+| A series | the next button while the last one still goes on |
+| Dash, back dash, sidestep | twice ahead, twice back, up or down |
+| Gather ki | hold G and tap back twice, holding the second |
+| Death move | ahead or back with E, for 2 bars of ki; some end a series |
+| Teleport behind | tap ahead in the guard as the blow lands, for 1 bar |
+| After one sent flying | E |
+| Throw | P + G |
+| Transform | P + K + G, with ki enough for the form |
+| Hyper mode, and in it the ultimate | P + K + G + E |
+| Pause, with the whole skill list | Start or Enter |
+
+On a touch screen the pairs have buttons of their own.
 
 ## What the alpha covers
 
-Every motion is the disc's: strikes, guards, reactions, falls and power-up poses. The original move lists, damage and
-computer play are not decoded, so the rules are this pak's own:
+From the disc: every fighter's commands and series, the time of each strike and of what may follow it, its reach by the
+limb's own way, damage and effect by what the other is doing (standing, attacking, in the air, from behind, guarding),
+what each costs in ki, steps, the sounds and voices of the moves, the forms, and the screens' pictures and letters.
 
-- A strike's button, height, reach and moment of contact are measured on its motion. Damage follows from its speed.
-- Each fighter has up to twelve strikes, not the whole move list. Some have one strike on two buttons.
-- The energy blast is this pak's: a plain ball of light with the right punch's motion, the same for everyone.
-- Which sound goes with what is a guess from the sounds' shape, as are the arenas' songs.
-- The arena is a circle of 7 m on the disc's flat floor. There are no walls.
+This pak's own, for the disc's program has them and its data does not:
 
-Missing: ki, transformations in a fight, special attacks and beams, flying and air fights, teleports, throws, Dragon
-Universe and the tournament, capsules, breakable scenery, voices, faces, movies, settings, saves and online play.
+- How long the reactions hold, how damage shrinks in a long series, how fast ki comes and goes.
+- The looks of energy: blasts, beams and auras are drawn from the disc's pictures, but alike for all but their colour.
+- The ultimate attack is a rush of the fighter's own strikes, not the film of the original.
+- The sounds of blows and guards, picked by their shape, and the arenas' songs.
+- The computer's play, the camera, and the modes for four.
+- The arena is a circle of 9 m on the disc's flat floor.
+
+Missing: Dragon Universe and the tournament, capsules, the button duels, fused and absorbed forms gained in a fight,
+breakable scenery, moving faces, movies, settings, saves and online play.
 
 ## Development
 
 - `src/` is the builder, as a command line and as OpenKumite's module.
-- `game/src/`: `model.rs` reads the GLBs, `moves.rs` finds and measures a fighter's motions, `fight.rs` has the rules,
-  `cpu.rs` the computer's pad, `view.rs` the camera, `ui.rs` the screens.
+  `moves.rs` reads the disc's commands, moves and hits, `pictures.rs` the screens, `voices.rs` the sound banks.
+- `game/src/`: `model.rs` reads the GLBs, `moves.rs` a fighter's commands and moves, `fight.rs` has the rules, `cpu.rs`
+  the computer's pad, `view.rs` the camera and the energy, `ui.rs` the screens.
 - `sh check.sh` runs formatting, Clippy and the tests. These variables add a build with and without music, every fighter,
   costume and clip, a match in every arena, and pictures from the engine:
 
