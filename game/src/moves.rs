@@ -1,94 +1,211 @@
-//! What a fighter can do, found among the clips of their GLB. The disc's own move tables are not decoded: a strike's
-//! button, height, reach and moment of contact are measured on its motion.
+//! What a fighter can do: the disc's commands, moves and hits (the builder's `moves/*.json`), with where each motion goes
+//! and strikes measured on the fighter's own model.
 use crate::model::{Model, SCALE};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec2, Vec3};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 
-pub const TICKS: f32 = 60.;
+/// The buttons as the disc numbers them, which are the engine's four.
+pub const P: u16 = 1;
+pub const K: u16 = 2;
+pub const G: u16 = 4;
+pub const E: u16 = 8;
 
-/// What a strike lands with: where it is farthest ahead of the hip.
-#[derive(Clone, Copy, Debug)]
-pub struct Strike {
-    pub tick: u32,
-    pub reach: f32,
-    pub height: f32,
-    /// The height as a share of the attacker's own: a child's punch to the face is no low kick.
-    pub share: f32,
-    /// 0 left hand, 1 right hand, 2 left foot, 3 right foot.
-    pub limb: usize,
+/// What a hit does to one who stands, strikes, flies... : damage, reaction, motion, and two measures.
+pub type Row = (u16, u16, i16, f32, f32);
+
+#[derive(Deserialize)]
+struct Node {
+    way: u16,
+    buttons: u16,
+    from: u16,
+    to: u16,
+    flags: u16,
+    state: u16,
+    skill: u16,
+    cost: u16,
+    ground: u16,
+    air: u16,
+    next: Vec<Node>,
+}
+#[derive(Deserialize)]
+struct Touch {
+    from: u16,
+    to: u16,
+    hit: usize,
+    flags: u16,
+    bone: u16,
+    size: u8,
+}
+#[derive(Deserialize)]
+struct Raw {
+    clip: String,
+    cancel: Option<u16>,
+    end: Option<u16>,
+    #[serde(default)]
+    hits: Vec<Touch>,
+    #[serde(default)]
+    slides: Vec<(u16, f32)>,
+    #[serde(default)]
+    speeds: Vec<(u16, f32)>,
+    /// Frame, kind, number.
+    #[serde(default)]
+    cues: Vec<(u16, u32, u32)>,
+}
+#[derive(Deserialize)]
+pub struct Book {
+    commands: Vec<Node>,
+    moves: BTreeMap<u16, Raw>,
+    hits: Vec<[Row; 8]>,
+}
+
+/// What to press: `way` is 0 for any direction, 1 ahead, 2 back. After another, within its frames `from` to `to`.
+#[derive(Clone, Debug, Default)]
+pub struct Command {
+    pub way: u16,
+    pub buttons: u16,
+    pub from: f32,
+    pub to: f32,
+    pub flags: u16,
+    pub state: u16,
+    pub skill: u16,
+    pub cost: f32,
+    pub ground: u16,
+    pub air: u16,
+    pub next: Vec<usize>,
+}
+impl Command {
+    pub const BLAST: u16 = 1;
+    pub const DEATH: u16 = 2;
+    pub const TRANSFORM: u16 = 4;
+    pub const ULTIMATE: u16 = 8;
+    pub const HYPER: u16 = 0x400;
+    pub fn is(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Motion {
-    pub clip: usize,
-    pub ticks: u32,
-    /// Where the hip is over the floor, 30 a second: motions carry their own steps, in metres, ahead is +y.
-    pub root: Vec<Vec2>,
-    pub strike: Option<Strike>,
-    /// How far the feet sink under the floor: a motion that begins in the air is not fitted to it.
-    pub sunk: f32,
+pub struct Strike {
+    pub from: f32,
+    pub to: f32,
+    pub hit: usize,
+    pub flags: u16,
+    pub size: f32,
+    /// Where it is on each of its frames: sideways, up and ahead of the fighter's own place.
+    pub path: Vec<Vec3>,
 }
 
-impl Motion {
-    pub fn root(&self, tick: u32) -> Vec2 {
-        let at = tick.min(self.ticks) as f32 / 2.;
+#[derive(Clone, Debug, Default)]
+pub struct Move {
+    pub clip: usize,
+    /// How long the motion is, when another may begin, and when it is over: frames of a sixtieth.
+    pub ticks: f32,
+    pub cancel: f32,
+    pub end: f32,
+    /// Where the hip is over the floor, every other frame, in metres; ahead is +y.
+    pub root: Vec<Vec2>,
+    pub strikes: Vec<Strike>,
+    pub slides: Vec<(f32, f32)>,
+    pub speeds: Vec<(f32, f32)>,
+    /// When it lets go of its energy.
+    pub fire: f32,
+    /// Sounds: the frame, whether it is the voice, and which of the bank.
+    pub cues: Vec<(f32, bool, u8)>,
+}
+fn at(keys: &[(f32, f32)], frame: f32, none: f32) -> f32 {
+    keys.iter().rev().find(|k| k.0 <= frame).map_or(none, |k| k.1)
+}
+impl Move {
+    pub fn root(&self, frame: f32) -> Vec2 {
+        let at = frame.clamp(0., self.ticks) / 2.;
         let i = (at as usize).min(self.root.len().saturating_sub(1));
         let j = (i + 1).min(self.root.len().saturating_sub(1));
         self.root.get(i).zip(self.root.get(j)).map_or(Vec2::ZERO, |(a, b)| a.lerp(*b, at.fract()))
     }
-    /// The disc's steps and dashes stay on the spot, the game moves them: metres a second.
-    fn driven(mut self, speed: f32) -> Self {
-        self.root.iter_mut().enumerate().for_each(|(k, r)| r.y = speed * k as f32 / 30.);
-        self
+    /// Metres it slides ahead on this frame.
+    pub fn slide(&self, frame: f32) -> f32 {
+        at(&self.slides, frame, 0.).clamp(-2., 2.) * SCALE
+    }
+    pub fn speed(&self, frame: f32) -> f32 {
+        at(&self.speeds, frame, 1.).clamp(0.2, 3.)
     }
 }
 
-/// Heights a strike comes at, and is guarded at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Level {
-    High,
-    Mid,
-    Low,
+/// The numbers of the motions every fighter has.
+pub mod id {
+    pub const STAND: u16 = 0;
+    pub const GUARD: u16 = 2;
+    pub const WALK: u16 = 3;
+    pub const BACK: u16 = 4;
+    pub const STEP: u16 = 5;
+    pub const HOP: u16 = 6;
+    pub const LEFT: u16 = 7;
+    pub const RIGHT: u16 = 8;
+    pub const DASH: u16 = 10;
+    pub const DASH_BACK: u16 = 13;
+    pub const CHARGE: u16 = 16;
+    pub const ASIDE: u16 = 18;
+    pub const LIE: u16 = 42;
+    pub const RISE: u16 = 43;
+    pub const PRONE: u16 = 36;
+    pub const PRONE_RISE: u16 = 37;
+    pub const BLOWN: u16 = 148;
+    pub const HURT: u16 = 64;
+    pub const AIR: u16 = 256;
+    pub const TAUNT: u16 = 0x2d0;
+    pub const INTRO: u16 = 0x280;
+    pub const WIN: u16 = 0x2a0;
+    pub const POWER: u16 = 0x2e0;
 }
-pub const LEVELS: [Level; 3] = [Level::High, Level::Mid, Level::Low];
-
-impl Strike {
-    pub fn level(&self) -> Level {
-        match self.share {
-            h if h >= 0.8 => Level::High,
-            h if h >= 0.5 => Level::Mid,
-            _ => Level::Low,
-        }
-    }
-    pub fn damage(&self) -> i32 {
-        3 + self.tick as i32 / 4 + if self.limb > 1 { 2 } else { 0 }
-    }
+/// What is used besides the commands' own moves.
+fn wanted(i: u16) -> bool {
+    (0..=22).contains(&i)
+        || (34..=53).contains(&i)
+        || (64..=160).contains(&i)
+        || (256..=278).contains(&i)
+        || (320..=400).contains(&i)
+        || [id::TAUNT, id::INTRO, id::WIN, id::POWER, id::POWER + 8, id::POWER + 16].contains(&i)
 }
 
-/// Every motion a fighter uses.
+/// A fighter's whole art.
 #[derive(Clone, Debug, Default)]
 pub struct Kit {
     /// Height of the head in the stance.
     pub tall: f32,
-    pub stand: Motion,
-    /// Ahead, back, left, right, and the dash ahead.
-    pub walk: [Motion; 5],
-    /// By button, then by the held direction: none, ahead, down.
-    pub strikes: [[Motion; 3]; 4],
-    pub blast: Motion,
-    /// High and low.
-    pub guard: [Motion; 2],
-    /// By level.
-    pub block: [Motion; 3],
-    pub hurt: [Motion; 3],
-    pub stagger: [Motion; 3],
-    /// By level: on the back, on the back, on the face.
-    pub fall: [Motion; 3],
-    /// Face up and face down.
-    pub down: [Motion; 2],
-    pub rise: [Motion; 2],
-    /// Powering up, for the start and for a win.
-    pub pose: Motion,
+    pub commands: Vec<Command>,
+    pub roots: Vec<usize>,
+    pub moves: HashMap<u16, Move>,
+    pub hits: Vec<[Row; 8]>,
+    /// How many forms there are.
+    pub forms: usize,
+}
+impl Kit {
+    pub fn get(&self, id: u16) -> &Move {
+        static NONE: std::sync::LazyLock<Move> = std::sync::LazyLock::new(Move::default);
+        self.moves.get(&id).or_else(|| self.moves.get(&id::STAND)).unwrap_or(&NONE)
+    }
+    pub fn has(&self, id: u16) -> bool {
+        self.moves.contains_key(&id)
+    }
+    fn command(&mut self, n: Node) -> usize {
+        let next = n.next.into_iter().map(|n| self.command(n)).collect();
+        self.commands.push(Command {
+            way: n.way,
+            buttons: n.buttons,
+            from: n.from.into(),
+            to: n.to.into(),
+            flags: n.flags,
+            state: n.state,
+            skill: n.skill,
+            cost: n.cost.into(),
+            ground: n.ground,
+            air: n.air,
+            next,
+        });
+        self.commands.len() - 1
+    }
 }
 
 struct Find<'a> {
@@ -97,151 +214,154 @@ struct Find<'a> {
     hip: usize,
     head: usize,
     feet: Vec<usize>,
-    /// Hands, then ankles: left before right.
-    limbs: [usize; 4],
+    hands: [usize; 2],
     tall: f32,
     /// This fighter's legs against those the common motions were made for.
     legs: f32,
+    /// The same for its own: some fighters have another's.
+    own: f32,
+    /// The ways of the hip already measured: many moves share a motion.
+    ways: HashMap<usize, (f32, Vec<Vec2>)>,
 }
 
 impl Find<'_> {
-    fn world(&mut self, clip: usize, secs: f32) -> Result<Vec<Vec3>> {
-        let w = self.m.world(Mat4::from_scale(Vec3::splat(SCALE)), &[(clip, secs)])?;
-        Ok(w.iter().map(|w| w.w_axis.truncate()).collect())
+    fn world(&mut self, clip: usize, secs: f32) -> Result<Vec<Mat4>> {
+        self.m.world(Mat4::from_scale(Vec3::splat(SCALE)), &[(clip, secs)])
     }
-    /// The share of the hip's height that puts the feet on the floor as the clip begins.
-    fn share(&mut self, clip: usize) -> Result<f32> {
-        let at = self.world(clip, 0.)?;
-        let foot = self.feet.iter().map(|f| at[*f].y).fold(f32::MAX, f32::min);
-        Ok(if at[self.hip].y > 0.1 { ((at[self.hip].y - foot) / at[self.hip].y).clamp(0.3, 1.5) } else { 1. })
+    /// The share of the hip's height that puts the feet on the floor at this time.
+    fn share(&mut self, clip: usize, secs: f32) -> Result<f32> {
+        let at = self.world(clip, secs)?;
+        let y = |n: usize| at[n].w_axis.y;
+        let foot = self.feet.iter().map(|f| y(*f)).fold(f32::MAX, f32::min);
+        Ok(if y(self.hip) > 0.1 { ((y(self.hip) - foot) / y(self.hip)).clamp(0.3, 1.5) } else { 1. })
     }
-    fn own(&mut self, clip: usize) -> Result<Motion> {
-        let share = self.share(clip)?;
-        self.m.fit(clip, share)?;
-        self.motion(clip)
+    fn clip(&mut self, name: &str) -> Result<usize> {
+        let own = self.m.index(name).filter(|_| !name.starts_with("Common"));
+        let clip = own.map_or_else(|| self.m.adopt(self.common, name), Ok)?;
+        self.m.fit(clip, if own.is_some() { self.own } else { self.legs })?;
+        Ok(clip)
     }
-    /// One of the motions every fighter shares. They are Goku's in the converter's files.
-    fn shared(&mut self, slot: usize) -> Result<Motion> {
-        let name = format!("Common Main {slot:03}");
-        let known = self.m.index(&name).is_some();
-        let clip = self.m.adopt(self.common, &name)?;
-        if !known {
-            self.m.fit(clip, self.legs)?;
+    fn way(&mut self, clip: usize) -> Result<(f32, Vec<Vec2>)> {
+        if let Some(way) = self.ways.get(&clip) {
+            return Ok(way.clone());
         }
-        self.motion(clip)
+        let ticks = (self.m.secs(clip)? * 60.).round().max(1.);
+        let mut root = vec![];
+        for k in 0..=(ticks / 2.).ceil() as u32 {
+            let hip = self.m.place(clip, (k as f32 / 30.).min(ticks / 60.), self.hip)? * SCALE;
+            root.push(Vec2::new(hip.x, hip.z));
+        }
+        self.ways.insert(clip, (ticks, root.clone()));
+        Ok((ticks, root))
     }
-    fn motion(&mut self, clip: usize) -> Result<Motion> {
-        let secs = self.m.secs(clip)?;
-        let mut out = Motion { clip, ticks: (secs * TICKS).round() as u32, ..Default::default() };
-        let mut best: Option<(f32, Strike)> = None;
-        for k in 0..=out.ticks.div_ceil(2) {
-            let at = self.world(clip, (k as f32 / 30.).min(secs))?;
-            let hip = at[self.hip];
-            out.sunk = self.feet.iter().map(|f| -at[*f].y).fold(out.sunk, f32::max);
-            out.root.push(Vec2::new(hip.x, hip.z));
-            for (limb, p) in self.limbs.iter().map(|n| at[*n]).enumerate() {
-                // A foot on its way or on the floor is a step, not a kick.
-                let (reach, kick) = (p.z - hip.z, limb > 1);
-                if kick && (p.y < 0.2 * self.tall || reach < 0.42 * self.tall) || k < 3 {
-                    continue;
-                }
-                let score = reach + if kick { 1. } else { 0. };
-                if best.is_none_or(|b| score > b.0) {
-                    let share = p.y / self.tall;
-                    best = Some((score, Strike { tick: k * 2, reach, height: p.y, share, limb }));
-                }
+    fn read(&mut self, raw: &Raw, pose: bool) -> Result<Move> {
+        // The poses are some other body's: each is set on the floor by itself.
+        if pose && let Some(clip) = self.m.index(&raw.clip) {
+            let secs = self.m.secs(clip)?;
+            let mut share = 0f32;
+            for k in 0..=8 {
+                share = share.max(self.share(clip, secs * k as f32 / 8.)?);
             }
+            self.m.fit(clip, share)?;
         }
-        out.strike = best.map(|b| b.1);
+        let clip = self.clip(&raw.clip)?;
+        let (ticks, root) = self.way(clip)?;
+        let keys = |list: &[(u16, f32)]| list.iter().map(|k| (f32::from(k.0), k.1)).collect::<Vec<_>>();
+        let cue = |kinds: &[(u32, u32)]| raw.cues.iter().find(|c| kinds.contains(&(c.1, c.2))).map(|c| f32::from(c.0));
+        let fire = cue(&[(0, 0x66)])
+            .or_else(|| cue(&[(0, 0), (0, 1), (0, 0x32), (0, 0x33), (0, 0x34), (0, 0x35)]))
+            .unwrap_or(ticks * 0.4);
+        let end = raw.end.map_or(ticks, f32::from).clamp(1., ticks);
+        let mut out = Move {
+            clip,
+            ticks,
+            root,
+            cancel: raw.cancel.map(f32::from).filter(|c| *c > 0. && *c < end).unwrap_or(end),
+            end,
+            slides: keys(&raw.slides),
+            speeds: keys(&raw.speeds),
+            fire: fire.min(end - 1.).max(0.),
+            cues: (raw.cues.iter())
+                .filter(|c| matches!(c.1, 1..=3) && c.2 < 100)
+                .map(|c| (f32::from(c.0), c.1 == 3, c.2 as u8))
+                .collect(),
+            strikes: vec![],
+        };
+        // A record of nothing (4) only tells that a strike is coming.
+        for t in raw.hits.iter().filter(|t| t.flags != 4) {
+            let size = if t.size == 0 { 20 } else { t.size };
+            let mut path = vec![];
+            for frame in t.from..=t.to.max(t.from) {
+                let at = self.world(clip, f32::from(frame) / 60.)?;
+                let place = |n: usize| at[n].w_axis.truncate();
+                let hip = place(self.hip);
+                let far = |list: &[usize]| list.iter().map(|n| place(*n)).max_by(|a, b| a.z.total_cmp(&b.z));
+                let of = match t.bone {
+                    4 | 5 => far(&self.feet),
+                    8 | 9 | 14 | 15 | 3 => far(&self.hands),
+                    18 | 1 => Some(hip),
+                    2 => Some(place(self.head)),
+                    _ => far(&[self.hands[0], self.hands[1], self.head]),
+                };
+                path.push(of.unwrap_or(hip) - Vec3::new(hip.x, 0., hip.z));
+            }
+            out.strikes.push(Strike {
+                from: t.from.into(),
+                to: t.to.into(),
+                hit: t.hit,
+                flags: t.flags,
+                size: f32::from(size) * 0.1 * SCALE,
+                path,
+            });
+        }
         Ok(out)
     }
 }
 
 impl Kit {
-    pub fn new(m: &mut Model, common: &mut Model) -> Result<Self> {
+    pub fn new(m: &mut Model, common: &mut Model, own: Book, shared: &Book, forms: usize) -> Result<Self> {
         let node = |name: &str| m.node(name).with_context(|| format!("no {name} in {}", m.file));
         let mut f = Find {
             hip: node("WAIST")?,
             head: node("HEAD")?,
             feet: ["LFOOT1", "RFOOT1", "LFOOT2", "RFOOT2"].iter().filter_map(|n| m.node(n)).collect(),
-            limbs: [node("LHANDROT")?, node("RHANDROT")?, node("LFOOT1")?, node("RFOOT1")?],
+            hands: [node("LHANDROT")?, node("RHANDROT")?],
             tall: 1.,
             legs: 1.,
+            own: 1.,
+            ways: HashMap::new(),
             m,
             common,
         };
-        // A body made of two fighters' motions has its own set second.
-        let own = |f: &Find, set: &str| -> Vec<usize> {
-            let set = |n: &String| n.rsplit_once(' ').is_some_and(|n| n.0 == set);
-            (0..f.m.names.len()).filter(|i| set(&f.m.names[*i])).collect()
-        };
-        let mut clips = own(&f, "Main");
-        if clips.len() < 60 {
-            clips = own(&f, "Main 2");
-        }
-        ensure!(!clips.is_empty(), "no motions in {}", f.m.file);
-        let stand = f.own(clips[0])?;
-        f.tall = f.world(clips[0], 0.)?[f.head].y;
-        let stance = f.world(clips[0], 0.)?;
         let first = f.m.adopt(f.common, "Common Main 000")?;
-        f.legs = f.share(first)?;
-        let mut kit = Kit { tall: f.tall, stand, ..Default::default() };
-
-        let mut found: Vec<Motion> = vec![];
-        for &clip in &clips[1..] {
-            let ticks = f.m.secs(clip)? * TICKS;
-            if !(20. ..150.).contains(&ticks) {
-                continue;
-            }
-            let motion = f.own(clip)?;
-            if motion.sunk > 0.1 {
-                continue;
-            }
-            let (start, end) = (motion.root(0), motion.root(motion.ticks));
-            let last = f.world(clip, f32::MAX)?;
-            let up = (last[f.hip].y - stance[f.hip].y).abs() < 0.3 * f.tall;
-            // The long ones that stay on the spot are poses. A fist no farther than in the stance strikes nothing.
-            if motion.ticks == 119 && up && start.distance(end) < 0.2 && kit.pose.ticks == 0 {
-                kit.pose = motion;
-            } else if motion.ticks < 76
-                && up
-                && (end - start).x.abs() < 0.5
-                && (-0.2..1.8).contains(&(end - start).y)
-                && motion.strike.is_some_and(|s| s.reach > 0.4 * f.tall && (6..=40).contains(&s.tick))
-            {
-                found.push(motion);
+        f.legs = f.share(first, 0.)?;
+        if let Some(clip) = own.moves.get(&id::STAND).and_then(|r| f.m.index(&r.clip)) {
+            f.own = f.share(clip, 0.)?;
+        }
+        let mut kit = Self { hits: own.hits, forms, ..Default::default() };
+        kit.roots = own.commands.into_iter().map(|n| kit.command(n)).collect();
+        ensure!(!kit.roots.is_empty(), "no commands for {}", f.m.file);
+        let mut ids: Vec<u16> = kit.commands.iter().flat_map(|c| [c.ground, c.air]).collect();
+        ids.extend(own.moves.keys().chain(shared.moves.keys()).filter(|i| wanted(**i)));
+        ids.sort_unstable();
+        ids.dedup();
+        let mine = kit.hits.len();
+        kit.hits.extend(shared.hits.iter().copied());
+        for id in ids {
+            if let Some(raw) = own.moves.get(&id) {
+                kit.moves.insert(id, f.read(raw, [id::TAUNT, id::INTRO, id::WIN].contains(&id))?);
+            } else if let Some(raw) = shared.moves.get(&id) {
+                let mut m = f.read(raw, [id::TAUNT, id::INTRO, id::WIN].contains(&id))?;
+                m.strikes.iter_mut().for_each(|s| s.hit += mine);
+                kit.moves.insert(id, m);
             }
         }
-        found.sort_by_key(|m| m.strike.map(|s| s.tick)); // the quickest first
-        for (button, strikes) in kit.strikes.iter_mut().enumerate() {
-            for (way, level) in LEVELS.into_iter().enumerate() {
-                let of = |m: &&Motion, limb: usize| m.strike.is_some_and(|s| s.limb == limb);
-                let at = |m: &&Motion| m.strike.is_some_and(|s| s.level() == level);
-                // The button's limb at this height, any height, the other side's limb, whatever there is.
-                let pick = (found.iter().find(|m| of(m, button) && at(m)))
-                    .or_else(|| found.iter().filter(|m| of(m, button)).nth(way))
-                    .or_else(|| found.iter().find(|m| of(m, button)))
-                    .or_else(|| found.iter().find(|m| of(m, button ^ 1) && at(m)))
-                    .or_else(|| found.iter().find(|m| of(m, button ^ 1)))
-                    .or_else(|| found.first());
-                strikes[way] = pick.with_context(|| format!("no strikes in {}", f.m.file))?.clone();
-            }
+        for s in kit.moves.values_mut().flat_map(|m| &mut m.strikes) {
+            ensure!(s.hit < kit.hits.len(), "no such hit");
         }
-
-        // The common set has no names either: these slots were told by watching them.
-        let [step, back, left, right] = [f.shared(2)?, f.shared(3)?, f.shared(6)?, f.shared(7)?];
-        kit.walk = [step.driven(1.7), back.driven(-1.7), left, right, f.shared(9)?.driven(7.)];
-        kit.blast = kit.strikes[1][0].clone();
-        kit.guard = [f.shared(1)?, f.shared(45)?];
-        kit.block = [f.shared(42)?, f.shared(43)?, f.shared(45)?];
-        kit.hurt = [f.shared(70)?, f.shared(71)?, f.shared(78)?];
-        kit.stagger = [f.shared(94)?, f.shared(95)?, f.shared(96)?];
-        kit.fall = [f.shared(144)?, f.shared(143)?, f.shared(150)?];
-        kit.down = [f.shared(145)?, f.shared(153)?];
-        kit.rise = [f.shared(146)?, f.shared(154)?];
-        if kit.pose.ticks == 0 {
-            kit.pose = kit.stand.clone();
-        }
+        let stand = kit.get(id::STAND).clip;
+        f.tall = f.world(stand, 0.)?[f.head].w_axis.y;
+        kit.tall = f.tall;
         Ok(kit)
     }
 }

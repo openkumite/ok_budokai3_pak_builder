@@ -13,6 +13,19 @@ struct Local {
     s: Vec3,
 }
 
+impl Local {
+    fn set(&mut self, times: &[f32], keys: &Keys, time: f32) {
+        let j = times.partition_point(|t| *t <= time).min(times.len() - 1);
+        let i = j.saturating_sub(1);
+        let f = if i == j { 0. } else { ((time - times[i]) / (times[j] - times[i])).clamp(0., 1.) };
+        match keys {
+            Keys::Move(k) => self.t = k[i].lerp(k[j], f),
+            Keys::Scale(k) => self.s = k[i].lerp(k[j], f),
+            Keys::Turn(k) => self.r = k[i].lerp(k[j], f),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Keys {
     Move(Vec<Vec3>),
@@ -42,6 +55,10 @@ pub struct Model {
     /// Clip names in the file's order, then the adopted.
     pub names: Vec<String>,
     clips: HashMap<usize, (Clip, f32)>,
+    /// How each clip's way of the hip was changed.
+    fitted: HashMap<usize, f32>,
+    /// Another form's clips by this one's numbers.
+    same: HashMap<usize, usize>,
     materials: Vec<u32>,
     parts: Vec<Part>,
 }
@@ -80,6 +97,8 @@ impl Model {
             skins: vec![],
             names: glb.animations().map(|a| a.name().unwrap_or_default().to_owned()).collect(),
             clips: HashMap::new(),
+            fitted: HashMap::new(),
+            same: HashMap::new(),
             materials: vec![],
             parts: vec![],
             glb,
@@ -267,8 +286,26 @@ impl Model {
         self.names.push(name.to_owned());
         Ok(self.names.len() - 1)
     }
-    /// Many motions were made for one body: brings the hip's way in this one to another's legs.
+    /// The clip that is `clip` in an earlier form of the same fighter.
+    pub fn same(&mut self, first: &mut Model, clip: usize) -> Result<usize> {
+        if let Some(have) = self.same.get(&clip) {
+            return Ok(*have);
+        }
+        let name = first.names.get(clip).context("no such clip")?.clone();
+        let own = self.index(&name);
+        let here = own.map_or_else(|| self.adopt(first, &name), Ok)?;
+        if let (Some(_), Some(share)) = (own, first.fitted.get(&clip)) {
+            self.fit(here, *share)?;
+        }
+        self.same.insert(clip, here);
+        Ok(here)
+    }
+    /// Many motions were made for one body: brings the hip's way in this one to another's legs, once.
     pub fn fit(&mut self, clip: usize, share: f32) -> Result<()> {
+        if self.fitted.contains_key(&clip) {
+            return Ok(());
+        }
+        self.fitted.insert(clip, share);
         let hip = self.node("WAIST").context("no hip")?;
         self.clip(clip)?;
         for (node, _, keys) in self.clips.get_mut(&clip).into_iter().flat_map(|c| &mut c.0.0) {
@@ -285,20 +322,31 @@ impl Model {
         Ok(self.clip(clip)?.1)
     }
 
+    /// Where one node is in the model's own units, at a clip's time.
+    pub fn place(&mut self, clip: usize, time: f32, node: usize) -> Result<Vec3> {
+        let mut chain = vec![];
+        let mut next = Some(node);
+        while let Some(i) = next {
+            chain.push(i);
+            next = self.order.iter().find(|o| o.0 == i).and_then(|o| o.1);
+        }
+        self.clip(clip)?;
+        let tracks = &self.clips[&clip].0.0;
+        let mut out = Mat4::IDENTITY;
+        for &i in chain.iter().rev() {
+            let mut l = self.rest[i];
+            tracks.iter().filter(|t| t.0 == i).for_each(|t| l.set(&t.1, &t.2, time));
+            out *= Mat4::from_scale_rotation_translation(l.s, l.r, l.t);
+        }
+        Ok(out.w_axis.truncate())
+    }
+
     /// Every node's place with these clips at these times, at rest without.
     pub fn world(&mut self, place: Mat4, motions: &[(usize, f32)]) -> Result<Vec<Mat4>> {
         let mut local = self.rest.clone();
         for &(clip, time) in motions {
             for (node, times, keys) in &self.clip(clip)?.0.0 {
-                let j = times.partition_point(|t| *t <= time).min(times.len() - 1);
-                let i = j.saturating_sub(1);
-                let f = if i == j { 0. } else { ((time - times[i]) / (times[j] - times[i])).clamp(0., 1.) };
-                let l = &mut local[*node];
-                match keys {
-                    Keys::Move(k) => l.t = k[i].lerp(k[j], f),
-                    Keys::Scale(k) => l.s = k[i].lerp(k[j], f),
-                    Keys::Turn(k) => l.r = k[i].lerp(k[j], f),
-                }
+                local[*node].set(times, keys, time);
             }
         }
         let mut world = vec![Mat4::IDENTITY; local.len()];
