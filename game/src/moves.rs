@@ -113,6 +113,8 @@ pub struct Move {
     pub speeds: Vec<(f32, f32)>,
     /// When it lets go of its energy.
     pub fire: f32,
+    /// The hands at that moment: sideways, up and ahead of the fighter's own place.
+    pub hands: Option<Vec3>,
     /// Sounds: the frame, whether it is the voice, and which of the bank.
     pub cues: Vec<(f32, bool, u8)>,
 }
@@ -273,6 +275,21 @@ impl Find<'_> {
         self.ways.insert(clip, (ticks, root.clone()));
         Ok((ticks, root))
     }
+    /// The hand that is farther ahead, or between both where they are together.
+    fn hands(&mut self, clip: usize, secs: f32) -> Result<Option<Vec3>> {
+        let at = self.world(clip, secs)?;
+        let list = ["RHANDROT", "LHANDROT"].map(|n| self.m.node(n).map(|n| at[n].w_axis.truncate()));
+        let [Some(a), Some(b)] = list else { return Ok(None) };
+        let hand = if a.distance(b) < 0.45 {
+            (a + b) / 2.
+        } else if a.z > b.z {
+            a
+        } else {
+            b
+        };
+        let hip = at[self.hip].w_axis;
+        Ok(Some(hand - Vec3::new(hip.x, 0., hip.z)))
+    }
     /// `ground`: a blow that begins on the floor.
     fn read(&mut self, raw: &Raw, pose: bool, ground: bool) -> Result<Move> {
         // The poses are some other body's: each is set on the floor by itself.
@@ -313,6 +330,7 @@ impl Find<'_> {
                 .map(|c| (f32::from(c.0), c.1 == 3, c.2 as u8))
                 .collect(),
             strikes: vec![],
+            hands: self.hands(clip, fire.min(end - 1.).max(0.) / 60.)?,
         };
         // A record of nothing (4) only tells that a strike is coming.
         for t in raw.hits.iter().filter(|t| t.flags != 4) {

@@ -267,6 +267,12 @@ impl Player {
     pub fn chest(&self, kit: &Kit) -> Vec3 {
         on(self.pos, self.y + kit.tall * 0.72)
     }
+    /// Where their energy is let go.
+    pub fn hands(&self, m: &Move, kit: &Kit) -> Vec3 {
+        let ahead = on(turned(Vec2::Y, self.turn), 0.) * 0.35;
+        let at = |h: Vec3| on(self.pos + turned(Vec2::new(h.x, h.z), self.turn), self.y + h.y);
+        m.hands.map_or_else(|| self.chest(kit) + ahead, at)
+    }
     fn open(&self) -> bool {
         !matches!(self.act, Act::Down(_) | Act::Rise | Act::Pose | Act::Held | Act::Change(_))
     }
@@ -788,7 +794,7 @@ impl Fight {
             p.fired = true;
             let beam = c.is(Command::DEATH) && m.strikes.is_empty();
             if beam || c.is(Command::BLAST) {
-                let at = p.chest(&kit) + on(ahead_of, 0.) * 0.55;
+                let at = p.hands(m, &kit) + on(ahead_of, 0.) * 0.2;
                 let to = foe.chest(&self.kits[p.foe]);
                 let way = (to - at).normalize_or(on(ahead_of, 0.)) * if beam { 0.34 } else { 0.24 };
                 let damage = if beam { 650 + 40 * i32::from(c.is(0x2000)) } else { 70 };

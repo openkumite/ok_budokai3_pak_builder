@@ -620,7 +620,7 @@ impl Guest {
     }
 
     pub fn connected(&mut self, h: &Contact) {
-        let Some((out, rows, _)) = self.out() else { return };
+        let Some((out, rows, volume)) = self.out() else { return };
         let state = if h.counter { 1 } else { self.state() };
         let f = &mut self.fight;
         match out {
@@ -629,7 +629,7 @@ impl Guest {
         }
         let (raw, effect, ..) = rows[state];
         let heavy = matches!(effect, 1 | 2) || raw >= 60;
-        f.impacts.push(Impact { at: h.point - Vec3::Y * self.floor, age: 0, blocked: h.blocked, heavy });
+        f.impacts.push(Impact { at: volume.to - Vec3::Y * self.floor, age: 0, blocked: h.blocked, heavy });
         if h.blocked {
             f.events.push(if rows[5].1 == 4 { Event::Block } else { Event::Break });
         } else {
