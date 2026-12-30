@@ -1,18 +1,19 @@
 //! Dragon Ball Z: Budokai 3 for OpenKumite: local fights with the player's own converted disc.
+#![cfg_attr(not(feature = "game"), allow(dead_code))] // another pak takes only a part of it
 mod cpu;
-mod fight;
-mod model;
-mod moves;
+pub mod fight;
+pub mod model;
+pub mod moves;
 mod ui;
-mod view;
+pub mod view;
 
 use anyhow::{Context, Result, ensure};
 use cpu::Cpu;
-use fight::{Act, Event, FULL, Fight, Phase};
+use fight::{Act, FULL, Fight, Phase};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, SoundFile, TouchButton, TouchPlace, button};
 use moves::{Book, E, G, K, Kit, P};
 use serde::Deserialize;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The menu's list of fighters: this many in a row.
 pub const COLUMNS: usize = 7;
@@ -48,43 +49,43 @@ const PAUSE: [&str; 5] = ["continue", "again", "commands", "reselect", "return"]
 const AFTER: [&str; 3] = ["again", "reselect", "return"];
 
 #[derive(Deserialize)]
-struct Index {
-    format: u32,
-    fighters: Vec<Fighter>,
-    arenas: Vec<Arena>,
-    music: Vec<String>,
+pub struct Index {
+    pub format: u32,
+    pub fighters: Vec<Fighter>,
+    pub arenas: Vec<Arena>,
+    pub music: Vec<String>,
 }
 #[derive(Deserialize)]
-struct Fighter {
-    name: String,
+pub struct Fighter {
+    pub name: String,
     /// The file with its commands, moves and hits.
-    moves: String,
+    pub moves: String,
     /// The folder of its voice.
-    voice: String,
-    models: Vec<Look>,
+    pub voice: String,
+    pub models: Vec<Look>,
 }
 /// A costume, with all the forms it goes through; the first is itself.
 #[derive(Deserialize)]
-struct Look {
-    file: String,
-    forms: Vec<Form>,
+pub struct Look {
+    pub file: String,
+    pub forms: Vec<Form>,
 }
 #[derive(Deserialize)]
-struct Form {
-    file: String,
-    face: String,
+pub struct Form {
+    pub file: String,
+    pub face: String,
 }
 #[derive(Deserialize)]
-struct Arena {
-    name: String,
-    file: String,
-    thumb: String,
+pub struct Arena {
+    pub name: String,
+    pub file: String,
+    pub thumb: String,
 }
 
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("the pak has no {file}"))
 }
-fn png(bytes: &[u8]) -> Result<image::RgbaImage> {
+pub fn png(bytes: &[u8]) -> Result<image::RgbaImage> {
     Ok(image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?.into_rgba8())
 }
 /// Shows a picture and gives its size.
@@ -337,7 +338,8 @@ impl Budokai3 {
             if actor.kit.is_none() {
                 let book = serde_json::from_slice(&read(&f.moves)?).with_context(|| f.moves.clone())?;
                 let common = self.view.common.as_mut().context("no common motions")?;
-                actor.kit = Some(Rc::new(Kit::new(&mut actor.forms[0], common, book, &self.shared, look.forms.len())?));
+                actor.kit =
+                    Some(Arc::new(Kit::new(&mut actor.forms[0], common, book, &self.shared, look.forms.len())?));
                 return Ok(());
             }
             if self.faces[i] != Some(pick) {
@@ -352,7 +354,7 @@ impl Budokai3 {
             self.go(Page::Gallery);
             return Ok(());
         }
-        let kits: Vec<Rc<Kit>> = self.view.actors.iter().filter_map(|a| a.kit.clone()).collect();
+        let kits: Vec<Arc<Kit>> = self.view.actors.iter().filter_map(|a| a.kit.clone()).collect();
         let teams: Vec<u8> = (0..4).map(|i| self.colour(i) as u8).collect();
         self.fight = Some(Fight::new(kits, &teams, self.mode == Mode::Practice));
         self.go(Page::Battle);
@@ -365,26 +367,11 @@ impl Budokai3 {
             sdk::sound_file(SoundFile { path: &path, volume, speed: 1., voice: None, loop_at: None });
         }
     }
-    /// The moves' own sounds and voices are the disc's. Which sound a blow makes it does not say: these were picked by
-    /// their shape, and the cries by their length.
     fn sounds(&mut self) {
         let Some(f) = &mut self.fight else { return };
         let (n, events) = (f.ticks as usize, std::mem::take(&mut f.events));
-        let voice = |i: usize, k: usize| format!("{}/{k:02}", self.index.fighters[self.picks[i].id].voice);
         for e in events {
-            let (name, volume) = match e {
-                Event::Cue(_, false, k) => (format!("battle/{k:02}"), 0.9),
-                Event::Cue(i, true, k) => (voice(i, k.into()), 0.8),
-                Event::Cry(i, strong) => (voice(i, usize::from(strong) * 6 + n % 6), 0.8),
-                Event::Vanish => ("sfx/21".into(), 0.8),
-                Event::Block => ("sfx/18".into(), 0.9),
-                Event::Break => ("sfx/19".into(), 0.9),
-                Event::Fight => ("sfx/08".into(), 0.6),
-                Event::Over => ("sfx/01".into(), 0.9),
-                Event::Hit { heavy: true } => ("sfx/20".into(), 0.9),
-                Event::Hit { .. } => (format!("sfx/{:02}", [2, 5, 6][n % 3]), 0.9),
-                Event::Slam => ("sfx/23".into(), 0.9),
-            };
+            let (name, volume) = e.sound(n, |i| &self.index.fighters[self.picks[i].id].voice);
             self.sound(&name, volume);
         }
     }
@@ -599,6 +586,7 @@ impl Game for App {
         self.run(|g| g.draw(size));
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

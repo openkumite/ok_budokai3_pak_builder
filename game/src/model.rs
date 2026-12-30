@@ -35,6 +35,19 @@ enum Keys {
 
 struct Clip(Vec<(usize, Vec<f32>, Keys)>);
 
+/// A mesh of the file.
+pub struct Piece {
+    /// Its picture's number, for [`Model::picture`].
+    pub picture: (Option<usize>, bool),
+    pub surface: Surface,
+    pub node: usize,
+    pub skin: usize,
+    /// Bind pose, and each vertex's joints and weights: none in an arena.
+    pub points: Vec<Vertex>,
+    pub joints: Vec<[(usize, f32); 4]>,
+    pub indices: Vec<u32>,
+}
+
 struct Part {
     mesh: u32,
     skin: usize,
@@ -51,7 +64,8 @@ pub struct Model {
     blob: Vec<u8>,
     rest: Vec<Local>,
     order: Vec<(usize, Option<usize>)>,
-    skins: Vec<Vec<(usize, Mat4)>>,
+    /// Of each joint its node and what takes a vertex to it.
+    pub skins: Vec<Vec<(usize, Mat4)>>,
     /// Clip names in the file's order, then the adopted.
     pub names: Vec<String>,
     clips: HashMap<usize, (Clip, f32)>,
@@ -88,7 +102,10 @@ fn bone(name: &str) -> &str {
 impl Model {
     /// Its nodes and clips, with nothing to show.
     pub fn motions(file: &str) -> Result<Self> {
-        let glb = Gltf::from_slice(&crate::read(file)?).with_context(|| file.to_owned())?;
+        Self::open(file, &crate::read(file)?)
+    }
+    pub fn open(file: &str, bytes: &[u8]) -> Result<Self> {
+        let glb = Gltf::from_slice(bytes).with_context(|| file.to_owned())?;
         let mut m = Self {
             file: file.to_owned(),
             blob: glb.blob.clone().context("no GLB data")?,
@@ -137,33 +154,28 @@ impl Model {
         Ok(())
     }
 
-    fn surfaces(&mut self, base: u32, moves: bool) -> Result<()> {
-        // shortcut: arenas stand still, until their clips are played.
-        let world = self.world(Mat4::from_scale(Vec3::splat(SCALE)), &[])?;
-        let mut textures = HashMap::new();
+    /// `key`: of a [`Piece`].
+    pub fn picture(&self, (picture, opaque): (Option<usize>, bool)) -> Result<image::RgbaImage> {
+        let mut png = match picture.and_then(|n| self.glb.images().nth(n)).map(|p| p.source()) {
+            Some(gltf::image::Source::View { view, .. }) => {
+                crate::png(self.blob.get(view.offset()..view.offset() + view.length()).context("texture range")?)?
+            }
+            _ => image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
+        };
+        if opaque {
+            png.pixels_mut().for_each(|p| p.0[3] = 255); // the disc's alpha means nothing there
+        }
+        Ok(png)
+    }
+    /// What a fighter (`moves`) or an arena is made of.
+    pub fn pieces(&mut self, moves: bool) -> Result<Vec<Piece>> {
+        let mut out = vec![];
         for node in self.glb.nodes() {
             let Some(mesh) = node.mesh() else { continue };
             for prim in mesh.primitives() {
                 let read = prim.reader(|_| Some(&self.blob));
                 let look = prim.material();
-                let picture = look.pbr_metallic_roughness().base_color_texture().map(|t| t.texture().source());
-                let opaque = look.alpha_mode() == AlphaMode::Opaque;
-                let key = (picture.as_ref().map(|p| p.index()), opaque);
-                if !textures.contains_key(&key) {
-                    let id = base + textures.len() as u32;
-                    let mut png = match picture.map(|p| p.source()) {
-                        Some(gltf::image::Source::View { view, .. }) => crate::png(
-                            self.blob.get(view.offset()..view.offset() + view.length()).context("texture range")?,
-                        )?,
-                        _ => image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
-                    };
-                    if opaque {
-                        png.pixels_mut().for_each(|p| p.0[3] = 255); // the disc's alpha means nothing there
-                    }
-                    ensure!(scene::material(id, [png.width(), png.height()], Filter::Smooth, &png), "texture refused");
-                    self.materials.push(id);
-                    textures.insert(key, id);
-                }
+                let picture = look.pbr_metallic_roughness().base_color_texture().map(|t| t.texture().source().index());
                 let additive = look.extras().as_ref().is_some_and(|e| e.get().contains("additive"));
                 let surface = match look.alpha_mode() {
                     _ if additive => Surface::Additive,
@@ -215,19 +227,38 @@ impl Model {
                     self.skins.push(vec![(node.index(), Mat4::IDENTITY)]);
                     joints = vec![[(0, 1.), (0, 0.), (0, 0.), (0, 0.)]; points.len()];
                 }
-                let indices: Vec<u32> = read.read_indices().context("no triangles")?.into_u32().collect();
-                let mut part =
-                    Part { mesh: base + self.parts.len() as u32, skin, posed: points.clone(), points, joints };
-                if part.joints.is_empty() {
-                    for v in &mut part.posed {
-                        v.pos = world[node.index()].transform_point3(v.pos.into()).into();
-                    }
-                } else {
-                    part.pose(&self.skins, &world);
-                }
-                ensure!(scene::mesh(part.mesh, textures[&key], surface, moves, &part.posed, &indices), "mesh refused");
-                self.parts.push(part);
+                let picture = (picture, look.alpha_mode() == AlphaMode::Opaque);
+                let indices = read.read_indices().context("no triangles")?.into_u32().collect();
+                out.push(Piece { picture, surface, node: node.index(), skin, points, joints, indices });
             }
+        }
+        Ok(out)
+    }
+
+    fn surfaces(&mut self, base: u32, moves: bool) -> Result<()> {
+        // shortcut: arenas stand still, until their clips are played.
+        let world = self.world(Mat4::from_scale(Vec3::splat(SCALE)), &[])?;
+        let mut textures = HashMap::new();
+        for p in self.pieces(moves)? {
+            if !textures.contains_key(&p.picture) {
+                let id = base + textures.len() as u32;
+                let png = self.picture(p.picture)?;
+                ensure!(scene::material(id, [png.width(), png.height()], Filter::Smooth, &png), "texture refused");
+                self.materials.push(id);
+                textures.insert(p.picture, id);
+            }
+            let Piece { skin, points, joints, .. } = p;
+            let mut part = Part { mesh: base + self.parts.len() as u32, skin, posed: points.clone(), points, joints };
+            if part.joints.is_empty() {
+                for v in &mut part.posed {
+                    v.pos = world[p.node].transform_point3(v.pos.into()).into();
+                }
+            } else {
+                part.pose(&self.skins, &world);
+            }
+            let texture = textures[&p.picture];
+            ensure!(scene::mesh(part.mesh, texture, p.surface, moves, &part.posed, &p.indices), "mesh refused");
+            self.parts.push(part);
         }
         Ok(())
     }
@@ -236,6 +267,12 @@ impl Model {
         self.parts.iter().map(|p| p.mesh)
     }
 
+    /// Each node's parent.
+    pub fn parents(&self) -> Vec<Option<usize>> {
+        let mut out = vec![None; self.order.len()];
+        self.order.iter().for_each(|o| out[o.0] = o.1);
+        out
+    }
     /// The node of this bone.
     pub fn node(&self, name: &str) -> Option<usize> {
         self.glb.nodes().position(|n| n.name().is_some_and(|n| bone(n) == name))

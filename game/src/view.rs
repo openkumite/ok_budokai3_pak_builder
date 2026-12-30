@@ -3,12 +3,12 @@ use crate::{
     Arena, Look,
     fight::{Act, Fight, Phase, Player, Shot},
     model::{Model, SCALE},
-    moves::Kit,
+    moves::{Kit, Move},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec2, Vec3};
 use kumite_sdk::scene::{self, Filter, Light, Scene, Shadow, Vertex};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const SPARK: u32 = 90_000; // its texture, past the models' numbers
 const BLEND: f32 = 6.;
@@ -36,17 +36,17 @@ const AURA: usize = 10;
 const SPARKS: usize = 12;
 
 /// A fighter's nodes as last shown, blended into the next motion.
-#[derive(Default)]
-struct Last {
+#[derive(Clone, Default)]
+pub struct Last {
     serial: u32,
     form: usize,
-    from: Vec<Mat4>,
-    shown: Vec<Mat4>,
+    pub from: Vec<Mat4>,
+    pub shown: Vec<Mat4>,
 }
 
 pub struct Actor {
     pub forms: Vec<Model>,
-    pub kit: Option<Rc<Kit>>,
+    pub kit: Option<Arc<Kit>>,
     /// Which one of the four colours of energy it has.
     color: usize,
     last: Last,
@@ -81,7 +81,7 @@ pub struct View {
 fn on(p: Vec2, y: f32) -> Vec3 {
     Vec3::new(p.x, y, p.y)
 }
-fn energy(name: &str) -> usize {
+pub fn energy(name: &str) -> usize {
     match name {
         n if ["Buu", "Dabura", "Android 18"].iter().any(|k| n.contains(k)) => 3,
         "Piccolo" | "Broly" | "Cell" | "Android 17" | "Saibaman" | "Cell Jr." => 2,
@@ -121,6 +121,34 @@ impl Lights {
         let near = self.out * 0.3;
         self.quad(picture, [from - side, to - side, to + side, from + side].map(|p| p + near), color);
     }
+}
+
+/// Every node of a fighter in the form and the motion they are in, blended from the one before. Gives the form.
+pub fn pose(forms: &mut [Model], last: &mut Last, p: &Player, m: &Move, place: Mat4) -> Result<usize> {
+    let form = p.form.min(forms.len().saturating_sub(1));
+    let (first, later) = forms.split_first_mut().context("no fighter")?;
+    let (model, clip) = match form.checked_sub(1).and_then(|k| later.get_mut(k)) {
+        Some(model) => {
+            let clip = model.same(first, m.clip)?;
+            (model, clip)
+        }
+        None => (first, m.clip),
+    };
+    let mut world = model.world(place, &[(clip, p.frame.min(m.ticks) / 60.)])?;
+    if last.serial != p.serial || last.form != form {
+        // Another form has other nodes: nothing to blend from.
+        let from = std::mem::take(&mut last.shown);
+        last.from = if last.form == form { from } else { vec![] };
+        (last.serial, last.form) = (p.serial, form);
+    }
+    let mix = (p.frame + 1.) / BLEND;
+    if mix < 1. {
+        for (w, from) in world.iter_mut().zip(&last.from) {
+            *w = *from * (1. - mix) + *w * mix;
+        }
+    }
+    last.shown = world;
+    Ok(form)
 }
 
 impl View {
@@ -183,32 +211,8 @@ impl View {
         let place = Mat4::from_translation(on(base, p.y))
             * Mat4::from_rotation_y(p.turn)
             * Mat4::from_scale(Vec3::splat(SCALE));
-        let form = p.form.min(actor.forms.len().saturating_sub(1));
-        let (first, later) = actor.forms.split_first_mut().context("no fighter")?;
-        let (model, clip) = match form.checked_sub(1).and_then(|k| later.get_mut(k)) {
-            Some(model) => {
-                let clip = model.same(first, m.clip)?;
-                (model, clip)
-            }
-            None => (first, m.clip),
-        };
-        let mut world = model.world(place, &[(clip, p.frame.min(m.ticks) / 60.)])?;
-        let last = &mut actor.last;
-        if last.serial != p.serial || last.form != form {
-            // Another form has other nodes: nothing to blend from.
-            let from = std::mem::take(&mut last.shown);
-            last.from = if last.form == form { from } else { vec![] };
-            (last.serial, last.form) = (p.serial, form);
-        }
-        let mix = (p.frame + 1.) / BLEND;
-        if mix < 1. {
-            for (w, from) in world.iter_mut().zip(&last.from) {
-                *w = *from * (1. - mix) + *w * mix;
-            }
-        }
-        model.show(&world)?;
-        last.shown = world;
-        Ok(())
+        let form = pose(&mut actor.forms, &mut actor.last, p, m, place)?;
+        actor.forms[form].show(&actor.last.shown)
     }
 
     fn scene(&self, eye: Vec3, aim: Vec3, fov: f32, actors: &[(Vec2, usize)]) -> Scene {

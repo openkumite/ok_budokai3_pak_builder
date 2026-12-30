@@ -1,11 +1,13 @@
 //! The fight, 60 ticks a second, by the disc's own commands, moves and hits. Up to four fighters in up to four teams.
+pub mod guest;
+
 use crate::model::SCALE;
 use crate::moves::{Command, E, G, K, Kit, Move, P, Row, id};
 use glam::{Vec2, Vec3};
 use kumite_sdk::button::{DOWN, LEFT, RIGHT, UP};
 use std::{
     f32::consts::{PI, TAU},
-    rc::Rc,
+    sync::Arc,
 };
 
 pub const HP: i32 = 3000;
@@ -65,6 +67,27 @@ pub enum Event {
     Over,
 }
 
+impl Event {
+    /// The moves' own sounds and voices are the disc's. Which sound a blow makes it does not say: these were picked by
+    /// their shape, and the cries by their length. `n` counts the ticks, `voice` gives the folder of a fighter's.
+    pub fn sound<'a>(self, n: usize, voice: impl Fn(usize) -> &'a str) -> (String, f32) {
+        let voice = |i: usize, k: usize| format!("{}/{k:02}", voice(i));
+        match self {
+            Self::Cue(_, false, k) => (format!("battle/{k:02}"), 0.9),
+            Self::Cue(i, true, k) => (voice(i, k.into()), 0.8),
+            Self::Cry(i, strong) => (voice(i, usize::from(strong) * 6 + n % 6), 0.8),
+            Self::Vanish => ("sfx/21".into(), 0.8),
+            Self::Block => ("sfx/18".into(), 0.9),
+            Self::Break => ("sfx/19".into(), 0.9),
+            Self::Fight => ("sfx/08".into(), 0.6),
+            Self::Over => ("sfx/01".into(), 0.9),
+            Self::Hit { heavy: true } => ("sfx/20".into(), 0.9),
+            Self::Hit { .. } => (format!("sfx/{:02}", [2, 5, 6][n % 3]), 0.9),
+            Self::Slam => ("sfx/23".into(), 0.9),
+        }
+    }
+}
+
 /// A word over the fight, by the one it is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Call {
@@ -94,6 +117,18 @@ pub struct Shot {
     pub size: f32,
     damage: i32,
     spent: bool,
+}
+
+impl Shot {
+    /// What it does to one in each state, as the disc's hits have it.
+    fn rows(&self) -> [Row; 8] {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|k| match (self.beam, k) {
+            (_, 5) => (self.damage as u16 / 5, 4, 6, 0., 0.),
+            (true, _) => (self.damage as u16, 2, 3, 70., 0.),
+            (false, 2 | 4) => (self.damage as u16, 1, 0, 0., 0.7),
+            _ => (self.damage as u16, 0, 7, 0., 0.),
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -134,6 +169,8 @@ pub struct Player {
     pub flying: bool,
     /// Of the hit's own, how far its motion carries.
     carry: f32,
+    /// How fast its motion goes.
+    pace: f32,
     /// The command it is in, and the one before.
     node: Option<usize>,
     from: Option<usize>,
@@ -187,6 +224,7 @@ impl Player {
             foe,
             flying: false,
             carry: 1.,
+            pace: 1.,
             node: None,
             from: None,
             used: 0,
@@ -206,10 +244,14 @@ impl Player {
         let tired = if self.tired > 600. { 2. } else { f32::from(self.tired > 300.) };
         (3. + self.form as f32 - tired) * KI
     }
+    /// The ki the next form asks for.
+    pub fn next(&self) -> f32 {
+        ((4. + self.form as f32) * KI).min(FULL)
+    }
     fn enter(&mut self, act: Act, id: u16) {
         // Its own motion in the air, where there is one.
         (self.act, self.id, self.frame) = (act, id, 0.);
-        (self.used, self.fired, self.carry) = (0, false, 1.);
+        (self.used, self.fired, self.carry, self.pace) = (0, false, 1., 1.);
         self.serial += 1;
         if act != Act::Attack {
             self.node = None;
@@ -241,9 +283,13 @@ impl Player {
     }
 }
 
+/// A blow lands so far over a head too, or under the feet.
+const SPARE: f32 = 0.35;
+
+#[derive(Clone)]
 pub struct Fight {
     pub players: Vec<Player>,
-    pub kits: Vec<Rc<Kit>>,
+    pub kits: Vec<Arc<Kit>>,
     pub shots: Vec<Shot>,
     pub time: u32,
     pub phase: Phase,
@@ -260,7 +306,7 @@ pub struct Fight {
 }
 
 impl Fight {
-    pub fn new(kits: Vec<Rc<Kit>>, teams: &[u8], practice: bool) -> Self {
+    pub fn new(kits: Vec<Arc<Kit>>, teams: &[u8], practice: bool) -> Self {
         let count = kits.len();
         let players = (0..count).map(|i| {
             let far = if count > 2 { 3. } else { 1.6 };
@@ -329,23 +375,8 @@ impl Fight {
         self.ticks += 1;
         self.impacts.iter_mut().for_each(|i| i.age += 1);
         self.impacts.retain(|i| i.age < 18);
-        for (i, p) in self.players.iter_mut().enumerate() {
-            let pad = pads.get(i).copied().unwrap_or(0);
-            let new = pad & !p.held;
-            let hit = new & 15;
-            // Buttons a few ticks apart count as pressed together.
-            p.press = match p.press {
-                Some((b, age, _)) if hit != 0 && age < 5 => Some((b | hit, age + 1, pad)),
-                _ if hit != 0 => Some((hit, 0, pad)),
-                Some((b, age, was)) if age < 14 => Some((b, age + 1, was)),
-                _ => None,
-            };
-            p.tap.1 += 1;
-            p.held = pad;
-            p.trail = (p.trail - 12).max(p.hp);
-            p.since += 1;
-            p.call = p.call.map(|c| (c.0, c.1 + 1)).filter(|c| c.1 < 70);
-            p.fresh |= new & 0xf0 != 0;
+        for i in 0..self.players.len() {
+            self.feel(i, pads.get(i).copied().unwrap_or(0));
         }
         if self.stop > 0 {
             self.stop -= 1;
@@ -405,6 +436,26 @@ impl Fight {
         self.players.iter_mut().for_each(|p| p.fresh = false);
     }
 
+    /// Takes in one's pad.
+    fn feel(&mut self, i: usize, pad: u16) {
+        let p = &mut self.players[i];
+        let new = pad & !p.held;
+        let hit = new & 15;
+        // Buttons a few ticks apart count as pressed together.
+        p.press = match p.press {
+            Some((b, age, _)) if hit != 0 && age < 5 => Some((b | hit, age + 1, pad)),
+            _ if hit != 0 => Some((hit, 0, pad)),
+            Some((b, age, was)) if age < 14 => Some((b, age + 1, was)),
+            _ => None,
+        };
+        p.tap.1 += 1;
+        p.held = pad;
+        p.trail = (p.trail - 12).max(p.hp);
+        p.since += 1;
+        p.call = p.call.map(|c| (c.0, c.1 + 1)).filter(|c| c.1 < 70);
+        p.fresh |= new & 0xf0 != 0;
+    }
+
     fn over(&mut self) {
         let mut left: Vec<u8> = self.players.iter().filter(|p| p.hp > 0).map(|p| p.team).collect();
         left.dedup();
@@ -441,7 +492,7 @@ impl Fight {
         if p.ki < cost || c.is(Command::ULTIMATE) && !p.hyper || c.is(Command::HYPER) && (p.hyper || p.ki < 3. * KI) {
             return false;
         }
-        if c.is(Command::TRANSFORM) && (p.form + 1 >= kit.forms || p.ki < (4. + p.form as f32) * KI) {
+        if c.is(Command::TRANSFORM) && (p.form + 1 >= kit.forms || p.ki < p.next()) {
             return false;
         }
         p.ki -= cost;
@@ -483,7 +534,9 @@ impl Fight {
         let mut all: Vec<usize> = list.iter().filter(fits).copied().collect();
         all.sort_by_key(|n| {
             let c = &kit.commands[*n];
-            (c.state != 0x40, c.state & 0x8000 == 0, c.way != way)
+            // (a skill on the buttons of a throw or of plain blows does not hide those)
+            let hides = c.is(Command::RARE) || c.buttons == THROW && c.flags != 0;
+            (hides, c.state != 0x40, c.state & 0x8000 == 0, c.way != way)
         });
         // Two with the same buttons are two of the disc's skills: up asks for the second.
         let twin = all.get(1).filter(|n| {
@@ -669,7 +722,7 @@ impl Fight {
         p.tired = (p.tired - if p.hyper { 0. } else { 0.35 }).max(0.);
 
         let before = p.frame;
-        p.frame += m.speed(p.frame);
+        p.frame += m.speed(p.frame) * p.pace;
         let lying = matches!(p.act, Act::Down(_) | Act::Launched | Act::Blown | Act::Held);
         if !lying && p.act != Act::Chase {
             let step = turned(m.root(p.frame.min(m.ticks)) - m.root(before), p.turn);
@@ -856,19 +909,11 @@ impl Fight {
         }
         for (n, j) in lands {
             let s = self.shots[n];
-            let row = |k: usize| -> Row {
-                match (s.beam, k) {
-                    (_, 5) => (s.damage as u16 / 5, 4, 6, 0., 0.),
-                    (true, _) => (s.damage as u16, 2, 3, 70., 0.),
-                    (false, 2 | 4) => (s.damage as u16, 1, 0, 0., 0.7),
-                    _ => (s.damage as u16, 0, 7, 0., 0.),
-                }
-            };
-            let rows = [0, 1, 2, 3, 4, 5, 6, 7].map(row);
+            let rows = s.rows();
             self.hit(s.owner, j, &rows, 0, s.at, s.way);
         }
         let far = ROOM * 2.;
-        self.shots.retain(|s| !(s.spent && !s.beam) && s.age < 110 && s.at.length() < far && s.at.y > -0.5);
+        self.shots.retain(|s| !(s.spent && !s.beam) && s.age < 110 && s.at.distance(s.from) < far && s.at.y > -0.5);
         // What is left of a beam that landed goes out.
         for s in self.shots.iter_mut().filter(|s| s.spent) {
             s.way *= 0.5;
@@ -884,8 +929,9 @@ impl Fight {
             if !matches!(p.act, Act::Attack | Act::Change(_)) || p.hp <= 0 {
                 continue;
             }
-            for (n, s) in self.kits[i].get(p.id).strikes.iter().enumerate().take(30) {
-                if p.used & 1 << n != 0 || p.frame < s.from || p.frame > s.to + 1. {
+            let m = self.kits[i].get(p.id);
+            for (n, s) in m.strikes.iter().enumerate().take(30) {
+                if p.used & 1 << n != 0 || !m.out(s, p.frame) {
                     continue;
                 }
                 let k = ((p.frame - s.from) as usize).min(s.path.len().saturating_sub(1));
@@ -901,7 +947,7 @@ impl Fight {
                         || foe.pos.distance(p.pos) < BODY + 0.1
                             && around(towards(foe.pos - p.pos) - p.turn).abs() < 0.9;
                     let y = p.y + reach.y;
-                    if flat && y > foe.y - s.size - 0.35 && y < foe.y + tall + s.size + 0.35 {
+                    if flat && y > foe.y - s.size - SPARE && (y < foe.y + tall + s.size + SPARE || s.seizes()) {
                         let at = on(at.lerp(foe.pos, 0.4), y.clamp(foe.y + 0.25, foe.y + tall));
                         lands.push((i, j, n, s.hit, s.flags, at));
                     }
@@ -982,11 +1028,7 @@ impl Fight {
         if foe.combo == 1 {
             foe.hurt = 0;
         }
-        let raw = if effect == 3 { 260. } else { f32::from(raw) };
-        let level = 100. + 8. * (from.form as f32 - foe.form as f32) + if from.hyper { 20. } else { 0. };
-        let falls = 1f32.max(100. - 3. * (foe.combo as f32 - 1.)) / 100.;
-        let counter = if kind == 1 { 1.25 } else { 1. } * if foe.hyper { 1.5 } else { 1. };
-        let damage = ((raw * level / 100. * falls * counter) as i32).max(1);
+        let damage = takes(&from, foe, foe.combo, kind, &row);
         foe.hp = (foe.hp - damage).max(0);
         foe.hurt += damage;
         foe.since = 0;
@@ -1020,22 +1062,14 @@ impl Fight {
             }
             2 | 3 => {
                 foe.enter(Act::Blown, id::BLOWN);
-                let v = if effect == 3 {
-                    45.
-                } else if f1 == 0. {
-                    60.
-                } else {
-                    f1
-                };
-                foe.push = away * v.min(80.) * SCALE * 0.034;
-                foe.up = 0.055;
+                let (push, up) = flight(effect, f1, f2);
+                (foe.push, foe.up) = (away * push, up);
             }
             _ => {
                 const FALLS: [u16; 6] = [138, 128, 139, 129, 130, 130];
                 foe.enter(Act::Launched, FALLS[x.clamp(0, 5) as usize]);
-                let (up, on) = if effect == 1 { (f2, f1) } else { (0.8, 0.4) };
-                foe.up = if up == 0. { 1.5 } else { up } * 0.95 * SCALE;
-                foe.push = away * if on == 0. { 0.3 } else { on } * 0.85 * SCALE;
+                let (push, up) = flight(effect, f1, f2);
+                (foe.push, foe.up) = (away * push, up);
                 foe.flying = false;
             }
         }
@@ -1055,7 +1089,7 @@ impl Fight {
         let foe = &mut self.players[j];
         (foe.pos, foe.turn) = (foe.pos.lerp(at, 0.3), turn);
         let list: Vec<usize> = kits[0].roots.iter().copied().filter(|n| kits[0].commands[*n].buttons <= 2).collect();
-        if n % 20 == 0 && n + 30 < LONG {
+        if n.is_multiple_of(20) && n + 30 < LONG {
             let of = kits[0].commands[list[(n / 20) as usize % list.len().max(1)]].ground;
             self.players[i].enter(Act::Attack, of);
         }
@@ -1116,7 +1150,7 @@ impl Fight {
             for i in 0..self.players.len() {
                 let gone = self.players[self.players[i].foe].hp <= 0;
                 let p = &self.players[i];
-                if p.free() && (gone || p.act == Act::Free && self.ticks % 40 == 0) {
+                if p.free() && (gone || p.act == Act::Free && self.ticks.is_multiple_of(40)) {
                     let turn = p.turn;
                     self.aim(i);
                     self.players[i].turn = turn;
@@ -1125,13 +1159,34 @@ impl Fight {
         }
     }
 }
-/// The buttons of a throw, for the computer and the help.
+/// The health a blow takes that is the `combo`th in a row. `kind`: whom it meets, as in [`Row`]s.
+fn takes(from: &Player, foe: &Player, combo: u32, kind: usize, &(raw, effect, ..): &Row) -> i32 {
+    let raw = if effect == 3 { 260. } else { f32::from(raw) };
+    let level = 100. + 8. * (from.form as f32 - foe.form as f32) + if from.hyper { 20. } else { 0. };
+    let falls = 1f32.max(100. - 3. * (combo as f32 - 1.)) / 100.;
+    let counter = if kind == 1 { 1.25 } else { 1. } * if foe.hyper { 1.5 } else { 1. };
+    ((raw * level / 100. * falls * counter) as i32).max(1)
+}
+/// How fast a blow sends one away, and up.
+fn flight(effect: u16, f1: f32, f2: f32) -> (f32, f32) {
+    if matches!(effect, 2 | 3) {
+        let v = match f1 {
+            _ if effect == 3 => 45.,
+            0. => 60.,
+            f => f,
+        };
+        return (v.min(80.) * SCALE * 0.034, 0.055);
+    }
+    let (up, on) = if effect == 1 { (f2, f1) } else { (0.8, 0.4) };
+    (if on == 0. { 0.3 } else { on } * 0.85 * SCALE, if up == 0. { 1.5 } else { up } * 0.95 * SCALE)
+}
 /// The sounds of a move between two of its frames.
 fn cues(i: usize, m: &Move, before: f32, now: f32) -> impl Iterator<Item = Event> + '_ {
     let due = move |at: f32| (before < at || before == 0. && at == 0.) && now >= at && now > before;
     m.cues.iter().filter(move |c| due(c.0)).map(move |c| Event::Cue(i, c.1, c.2))
 }
 
+/// The buttons of a throw, for the computer and the help.
 pub const THROW: u16 = P | G;
 pub const FORM: u16 = P | K | G;
 pub const ALL: u16 = P | K | G | E;

@@ -18,7 +18,7 @@ fn command(way: u16, buttons: u16, state: u16, ground: u16, next: Vec<usize>) ->
     Command { way, buttons, from: 10., to: 22., state, ground, air: ground, next, ..Default::default() }
 }
 /// P and then P; ahead K throws up; P+K sends away; E a blast; ahead E a beam; P+G a throw.
-fn kit() -> Rc<Kit> {
+fn kit() -> Arc<Kit> {
     let light: [Row; 8] = [0, 1, 2, 3, 4, 5, 6, 7].map(|k| if k == 5 { (0, 4, 0, 0., 0.) } else { (50, 0, 7, 0., 0.) });
     let mut up = [(60, 1, 0, 0.3, 1.5); 8];
     up[5] = (0, 4, 0, 0., 0.);
@@ -48,7 +48,7 @@ fn kit() -> Rc<Kit> {
     for i in [0x204, 0x205, 0x207, id::POWER, id::POWER + 8, id::POWER + 16] {
         k.moves.insert(i, motion(40.));
     }
-    Rc::new(k)
+    Arc::new(k)
 }
 /// A fight at arm's length, with its rules but no clock.
 fn close() -> Fight {

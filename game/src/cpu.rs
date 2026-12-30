@@ -59,7 +59,7 @@ impl Cpu {
             return match roll {
                 0..=58 => self.keep(G, 18),
                 59..=66 => {
-                    self.queue = vec![G | if roll % 2 == 0 { UP } else { DOWN }];
+                    self.queue = vec![G | if roll.is_multiple_of(2) { UP } else { DOWN }];
                     self.keep(G, 6)
                 }
                 _ => self.keep(0, 10),
@@ -75,7 +75,7 @@ impl Cpu {
                 _ => self.keep(0, 12),
             };
         }
-        if me.form + 1 < kit.forms && me.ki >= (4. + me.form as f32) * KI && roll < 35 {
+        if me.form + 1 < kit.forms && me.ki >= me.next() && roll < 35 {
             return self.keep(0, 20).max(FORM);
         }
         if me.hyper && gap < 2.2 && roll < 30 {

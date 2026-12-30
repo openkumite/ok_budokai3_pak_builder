@@ -81,6 +81,8 @@ impl Command {
     pub const TRANSFORM: u16 = 4;
     pub const ULTIMATE: u16 = 8;
     pub const HYPER: u16 = 0x400;
+    /// On the buttons of plain blows; the disc does not say when.
+    pub const RARE: u16 = 0x1000;
     pub fn is(&self, flag: u16) -> bool {
         self.flags & flag != 0
     }
@@ -117,6 +119,13 @@ pub struct Move {
 fn at(keys: &[(f32, f32)], frame: f32, none: f32) -> f32 {
     keys.iter().rev().find(|k| k.0 <= frame).map_or(none, |k| k.1)
 }
+impl Strike {
+    /// The one a scene goes on from: it finds whoever is there, however high the fighter is.
+    pub fn seizes(&self) -> bool {
+        self.flags & 0x40 != 0
+    }
+}
+
 impl Move {
     pub fn root(&self, frame: f32) -> Vec2 {
         let at = frame.clamp(0., self.ticks) / 2.;
@@ -130,6 +139,10 @@ impl Move {
     }
     pub fn speed(&self, frame: f32) -> f32 {
         at(&self.speeds, frame, 1.).clamp(0.2, 3.)
+    }
+    /// Whether a strike is out on this frame. A fast motion does not pass over a short one.
+    pub fn out(&self, s: &Strike, frame: f32) -> bool {
+        frame >= s.from && frame <= s.to + self.speed(frame).max(1.)
     }
 }
 
@@ -158,6 +171,8 @@ pub mod id {
     pub const INTRO: u16 = 0x280;
     pub const WIN: u16 = 0x2a0;
     pub const POWER: u16 = 0x2e0;
+    /// Two in each other's reach, who strike and are thrown apart: of a scene both dash through.
+    pub const CLASH: [u16; 2] = [0x41a, 0x458];
 }
 /// What is used besides the commands' own moves.
 fn wanted(i: u16) -> bool {
@@ -166,7 +181,8 @@ fn wanted(i: u16) -> bool {
         || (64..=160).contains(&i)
         || (256..=278).contains(&i)
         || (320..=400).contains(&i)
-        || [id::TAUNT, id::INTRO, id::WIN, id::POWER, id::POWER + 8, id::POWER + 16].contains(&i)
+        || [id::TAUNT, id::INTRO, id::WIN, id::POWER, id::POWER + 8, id::POWER + 16, id::CLASH[0], id::CLASH[1]]
+            .contains(&i)
 }
 
 /// A fighter's whole art.
@@ -235,8 +251,11 @@ impl Find<'_> {
         let foot = self.feet.iter().map(|f| y(*f)).fold(f32::MAX, f32::min);
         Ok(if y(self.hip) > 0.1 { ((y(self.hip) - foot) / y(self.hip)).clamp(0.3, 1.5) } else { 1. })
     }
+    fn own_clip(&self, name: &str) -> Option<usize> {
+        self.m.index(name).filter(|_| !name.starts_with("Common"))
+    }
     fn clip(&mut self, name: &str) -> Result<usize> {
-        let own = self.m.index(name).filter(|_| !name.starts_with("Common"));
+        let own = self.own_clip(name);
         let clip = own.map_or_else(|| self.m.adopt(self.common, name), Ok)?;
         self.m.fit(clip, if own.is_some() { self.own } else { self.legs })?;
         Ok(clip)
@@ -254,7 +273,8 @@ impl Find<'_> {
         self.ways.insert(clip, (ticks, root.clone()));
         Ok((ticks, root))
     }
-    fn read(&mut self, raw: &Raw, pose: bool) -> Result<Move> {
+    /// `ground`: a blow that begins on the floor.
+    fn read(&mut self, raw: &Raw, pose: bool, ground: bool) -> Result<Move> {
         // The poses are some other body's: each is set on the floor by itself.
         if pose && let Some(clip) = self.m.index(&raw.clip) {
             let secs = self.m.secs(clip)?;
@@ -264,6 +284,11 @@ impl Find<'_> {
             }
             self.m.fit(clip, share)?;
         }
+        // The blows were made for one body, whoever has them, and not for the one in the fighter's own stance.
+        if ground && let Some(clip) = self.own_clip(&raw.clip) {
+            let share = self.share(clip, 0.)?;
+            self.m.fit(clip, share)?;
+        }
         let clip = self.clip(&raw.clip)?;
         let (ticks, root) = self.way(clip)?;
         let keys = |list: &[(u16, f32)]| list.iter().map(|k| (f32::from(k.0), k.1)).collect::<Vec<_>>();
@@ -271,7 +296,9 @@ impl Find<'_> {
         let fire = cue(&[(0, 0x66)])
             .or_else(|| cue(&[(0, 0), (0, 1), (0, 0x32), (0, 0x33), (0, 0x34), (0, 0x35)]))
             .unwrap_or(ticks * 0.4);
-        let end = raw.end.map_or(ticks, f32::from).clamp(1., ticks);
+        // (an end before its own strike is none: such a move only waits for the next)
+        let last = raw.hits.iter().filter(|t| t.flags != 4).map(|t| t.to).max().unwrap_or(0);
+        let end = raw.end.filter(|e| *e > last).map_or(ticks, f32::from).clamp(1., ticks);
         let mut out = Move {
             clip,
             ticks,
@@ -341,17 +368,25 @@ impl Kit {
         let mut kit = Self { hits: own.hits, forms, ..Default::default() };
         kit.roots = own.commands.into_iter().map(|n| kit.command(n)).collect();
         ensure!(!kit.roots.is_empty(), "no commands for {}", f.m.file);
+        let grounds: std::collections::HashSet<u16> = kit.commands.iter().map(|c| c.ground).collect();
+        let first = kit.roots.iter().find_map(|n| f.own_clip(&own.moves.get(&kit.commands[*n].ground)?.clip));
+        let blows = first.map_or(Ok(f.own), |clip| f.share(clip, 0.))?;
+        let stance = f.own;
         let mut ids: Vec<u16> = kit.commands.iter().flat_map(|c| [c.ground, c.air]).collect();
         ids.extend(own.moves.keys().chain(shared.moves.keys()).filter(|i| wanted(**i)));
         ids.sort_unstable();
         ids.dedup();
         let mine = kit.hits.len();
         kit.hits.extend(shared.hits.iter().copied());
+        // (those on the ground first: some in the air share their motions)
+        ids.sort_by_key(|i| !grounds.contains(i));
         for id in ids {
+            let (pose, ground) = ([id::TAUNT, id::INTRO, id::WIN].contains(&id), grounds.contains(&id));
+            f.own = if id < 0x200 { stance } else { blows };
             if let Some(raw) = own.moves.get(&id) {
-                kit.moves.insert(id, f.read(raw, [id::TAUNT, id::INTRO, id::WIN].contains(&id))?);
+                kit.moves.insert(id, f.read(raw, pose, ground)?);
             } else if let Some(raw) = shared.moves.get(&id) {
-                let mut m = f.read(raw, [id::TAUNT, id::INTRO, id::WIN].contains(&id))?;
+                let mut m = f.read(raw, pose, ground)?;
                 m.strikes.iter_mut().for_each(|s| s.hit += mine);
                 kit.moves.insert(id, m);
             }
