@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "budokai3_pak"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "ok_budokai3_pak_builder"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "kumite_pak",
