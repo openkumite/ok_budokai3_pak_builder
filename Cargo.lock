@@ -741,7 +741,7 @@ dependencies = [
 [[package]]
 name = "ok_budokai3_converter"
 version = "0.1.0"
-source = "git+https://github.com/openkumite/ok_budokai3_converter?branch=main#3044b6bcde22b250a32cd4d92ea8758d47ae658b"
+source = "git+https://github.com/openkumite/ok_budokai3_converter?branch=main#a01911b1a12151c1e86a4b4f2b9b701955426c58"
 dependencies = [
  "anyhow",
  "ok_converter_common",
