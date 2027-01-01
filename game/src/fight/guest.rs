@@ -304,6 +304,17 @@ impl Guest {
         self.settle(None);
         kit.get(id).ticks as u32 + 60
     }
+    /// The same before the first round; 0: they have no entrance.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.pose(at, forward);
+        let kit = self.fight.kits[0].clone();
+        if !kit.has(id::INTRO) {
+            return 0;
+        }
+        self.fight.players[0].enter(Act::Pose, id::INTRO);
+        self.settle(None);
+        kit.get(id::INTRO).ticks as u32
+    }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         self.health = 10000;
         let p = &mut self.fight.players[0];
@@ -991,6 +1002,17 @@ mod tests {
             if g[0].form() != form || g[0].rig().bind.len() != g[0].matrices().len() {
                 bad.push(format!("{who}: form {} for {form}", g[0].form()));
             }
+        }
+        let ticks = g[0].enter(Vec3::ZERO, Vec3::Z);
+        let (first, mut moved, mut heard) = (g[0].matrices(), 0., 0);
+        for _ in 0..ticks {
+            step(&mut g, [pad(0); 2]);
+            heard += g[0].calls().len();
+            moved = first.iter().zip(g[0].matrices()).map(|(a, b)| a.w_axis.distance(b.w_axis)).fold(moved, f32::max);
+        }
+        println!("{who} enters in {ticks} ticks with {heard} sounds, moves by {moved:.1}");
+        if ticks > 0 && moved < 0.1 {
+            bad.push(format!("{who} enters like a statue"));
         }
         assert!(g[0].win(Vec3::ZERO, Vec3::Z) > 60);
         // two who play by themselves hit each other
